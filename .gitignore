@@ -1,0 +1,54 @@
+# ---- Exclude old backend folder ----
+backend/
+
+# ---- Environment / Secrets ----
+.env
+.env.local
+.env.production
+backend_khush/.env
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+dist/
+build/
+*.egg
+venv/
+.venv/
+*.so
+
+# ---- Data / Indexes (generated at runtime) ----
+backend_khush/data/
+backend_khush/docs/
+backend_khush/frontend/uploaded.pdf
+backend_khush/frontend/images/
+
+# ---- Root PDFs and assets (not source code) ----
+/*.pdf
+/*.png
+
+# ---- Node / Frontend ----
+frontend/node_modules/
+frontend/dist/
+frontend/dist-ssr/
+*.local
+
+# ---- OS files ----
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---- Editor / IDE ----
+.vscode/
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# ---- Misc ----
+*.log
+*.tmp

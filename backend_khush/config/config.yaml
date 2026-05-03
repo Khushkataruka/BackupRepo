@@ -1,0 +1,105 @@
+# ============================================================
+# PowerMind RAG Pipeline — Master Configuration
+# ============================================================
+
+# --- PDF Ingestion ---
+ingestion:
+  supported_extensions: [".pdf"]
+  remove_headers_footers: true
+  min_page_chars: 50              # skip near-empty pages
+
+# --- Chunking ---
+chunking:
+  child_chunk_tokens: 300
+  parent_chunk_tokens: 1200
+  chunk_overlap_tokens: 50
+  sentence_split_pattern: '(?<=[.!?])\s+'
+
+# --- Embedding ---
+embedding:
+  model_name: "sentence-transformers/all-MiniLM-L6-v2"
+  batch_size: 32
+  max_seq_length: 256
+  normalize: true
+  device: "cpu"                  # "auto" | "cuda" | "cpu"
+
+# --- Retrieval ---
+retrieval:
+  faiss:
+    index_type: "flatip"          # inner-product for normalized vecs
+    top_k: 20
+  bm25:
+    top_k: 20
+    tokenizer: "simple"           # "simple" (split+lower) 
+  hybrid:
+    rrf_k: 60                     # RRF constant
+    top_k: 15                     # after fusion
+
+# --- Reranking ---
+reranking:
+  model_name: "cross-encoder/ms-marco-MiniLM-L-6-v2"
+  top_k: 5                       # keep top-k after reranking
+  batch_size: 16
+  device: "cpu"
+
+# --- Confidence Scoring (3-Level System) ---
+confidence:
+  weights:
+    dense: 0.50
+    sparse: 0.20
+    reranker: 0.30
+  thresholds:
+    t_high: 0.40                  # >= t_high → generate answer
+    t_low: 0.20                   # >= t_low  → ask clarification
+                                  # <  t_low  → refuse safely
+  normalization:
+    dense_min: 0.0
+    dense_max: 1.0
+    sparse_min: 0.0
+    sparse_max: 30.0              # typical BM25 upper bound
+    reranker_sigmoid_scale: 1.0   # sigmoid(score * scale)
+
+# --- LLM (Groq) ---
+llm:
+  provider: "groq"
+  primary_model: "llama-3.3-70b-versatile"
+  fallback_model: "llama3-8b-8192"
+  temperature: 0.1
+  max_tokens: 2048
+  retry_attempts: 3
+  retry_delay: 1.0                # base delay in seconds (exponential)
+  timeout: 60
+
+# --- Query Rewriting ---
+query_rewriting:
+  enabled: true
+  max_history_turns: 1
+
+# --- Grounding Guard ---
+grounding:
+  min_keyword_overlap: 0.3
+  enabled: true
+
+# --- Memory ---
+memory:
+  max_turns: 20
+  persistence_dir: "./data/sessions"
+  entity_tracking: true
+
+# --- API ---
+api:
+  host: "0.0.0.0"
+  port: 8000
+  debug: false
+  cors_origins: ["*"]
+
+# --- Storage ---
+storage:
+  index_dir: "./data/indexes"
+  chunks_dir: "./data/chunks"
+
+# --- Logging ---
+logging:
+  level: "INFO"                   # DEBUG | INFO | WARNING | ERROR
+  format: "%(asctime)s | %(name)-25s | %(levelname)-7s | %(message)s"
+  file: "./data/logs/powermind.log"
