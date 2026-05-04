@@ -179,6 +179,8 @@ function MainApp({ user, onLogout }) {
       formData.append('files', fileList[i]);
       newNames.push(fileList[i].name);
     }
+    // Pass current session_id so backend indexes into the right isolated pipeline
+    if (sessionId) formData.append('session_id', sessionId);
 
     setIsUploading(true);
     try {
@@ -186,7 +188,7 @@ function MainApp({ user, onLogout }) {
         headers: { 'Content-Type': 'multipart/form-data' }
       });
 
-      // Add to current session's doc list
+      // Track docs per session
       if (sessionId) {
         setSessionDocsMap(prev => {
           const existing = prev[sessionId] || [];
@@ -198,11 +200,11 @@ function MainApp({ user, onLogout }) {
         pendingDocsRef.current = [...new Set([...pendingDocsRef.current, ...newNames])];
       }
 
-      // Update display
+      // Update display — all docs are always removable
       setUploadedDocs(prev => {
         const existingNames = new Set(prev.map(d => d.name));
         const newDocs = newNames.filter(n => !existingNames.has(n)).map(name => ({
-          name, removable: !hasQueriedRef.current
+          name, removable: true
         }));
         return [...prev, ...newDocs];
       });
@@ -250,9 +252,14 @@ function MainApp({ user, onLogout }) {
         body: JSON.stringify({ message: text, model: selectedModel, session_id: sessionId }),
       });
 
+      if (!response.ok) {
+        throw new Error(`Server returned ${response.status}: ${response.statusText}`);
+      }
+
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
+      let hasError = false;
 
       while (true) {
         const { done, value } = await reader.read();
@@ -287,6 +294,7 @@ function MainApp({ user, onLogout }) {
                   msg.id === aiMsgId ? { ...msg, points: data.points || [], evidence: data.evidence || [], isStreaming: false } : msg
                 ));
               } else if (eventType === 'error') {
+                hasError = true;
                 setIsTyping(false);
                 setMessages(prev => {
                   if (!streamStarted) {
@@ -303,7 +311,9 @@ function MainApp({ user, onLogout }) {
         }
       }
       setIsTyping(false);
-      fetchChatHistory();
+      if (!hasError) {
+        fetchChatHistory();
+      }
     } catch (err) {
       console.error(err);
       setIsTyping(false);

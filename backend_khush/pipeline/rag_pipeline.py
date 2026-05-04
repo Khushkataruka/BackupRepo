@@ -33,11 +33,6 @@ from config.settings import get_settings, setup_logging
 from ingestion.pdf_processor import PDFProcessor, ProcessedDocument
 import os
 
-try:
-    from ingestion.llama_parser import LlamaParseProcessor
-except ImportError:
-    LlamaParseProcessor = None
-
 from chunking.smart_chunker import SmartChunker, ChunkStore
 from embedding.embedder import Embedder
 from retrieval.faiss_index import FAISSIndex
@@ -65,12 +60,7 @@ class RAGPipeline:
         self.debug = debug
 
         # Core components (lazy-initialized on first use)
-        if os.getenv("LLAMA_CLOUD_API_KEY") and LlamaParseProcessor is not None:
-            logger.info("Using LlamaParse for ingestion")
-            self._pdf_processor = LlamaParseProcessor()
-        else:
-            logger.info("Using PyMuPDF for ingestion (LLAMA_CLOUD_API_KEY not found)")
-            self._pdf_processor = PDFProcessor()
+        self._pdf_processor = PDFProcessor()
             
         self._chunker = SmartChunker()
         self._embedder: Optional[Embedder] = None
@@ -137,7 +127,7 @@ class RAGPipeline:
     # Phase 1: Ingestion & Indexing
     # ------------------------------------------------------------------
 
-    def ingest(self, paths: List[str], force: bool = False) -> Dict:
+    def ingest(self, paths: List[str], force: bool = False, session_id: str = None) -> Dict:
         """Ingest PDFs, chunk, embed, and build indexes."""
         logger.info("═" * 60)
         logger.info("INGESTION STARTED — %d paths", len(paths))
@@ -199,8 +189,8 @@ class RAGPipeline:
         # 7. Build parent retriever
         self._parent_retriever = ParentRetriever(self._chunk_store)
 
-        # 8. Persist
-        self._persist_indexes()
+        # 8. Persist — pass session_id so chunks go to SQLite
+        self._persist_indexes(session_id=session_id)
         self._is_indexed = True
 
         result = {
@@ -214,18 +204,50 @@ class RAGPipeline:
         logger.info("INGESTION COMPLETE: %s", result)
         return result
 
-    def _persist_indexes(self) -> None:
-        """Save indexes and chunk store to disk."""
+    def _persist_indexes(self, session_id: str = None) -> None:
+        """Save FAISS+BM25 to disk. Save chunk text to SQLite (replaces pickle)."""
         self._index_dir.mkdir(parents=True, exist_ok=True)
-        self._chunks_dir.mkdir(parents=True, exist_ok=True)
 
         if self._faiss:
             self._faiss.save(self._index_dir)
         if self._bm25:
             self._bm25.save(self._index_dir)
-        if self._chunk_store:
-            with open(self._chunks_dir / "chunk_store.pkl", "wb") as f:
-                pickle.dump(self._chunk_store, f)
+
+        # Persist chunk text to SQLite if we have a session_id
+        if session_id and self._chunk_store:
+            try:
+                from database import SessionLocal
+                from database.models import DocumentChunk
+                db = SessionLocal()
+                # Remove old chunks for this session first
+                db.query(DocumentChunk).filter(DocumentChunk.session_id == session_id).delete()
+                # Insert all chunks
+                all_chunks = self._chunk_store.child_chunks + self._chunk_store.parent_chunks
+                for c in all_chunks:
+                    db.add(DocumentChunk(
+                        chunk_id=c.chunk_id,
+                        session_id=session_id,
+                        chunk_type=c.chunk_type,
+                        parent_id=c.parent_id,
+                        document_id=c.document_id,
+                        source_path=c.source_path,
+                        page_number=c.page_number,
+                        text=c.text,
+                        token_count=c.token_count,
+                        section_heading=c.section_heading,
+                    ))
+                db.commit()
+                db.close()
+                logger.info("Saved %d chunks to SQLite for session %s", len(all_chunks), session_id)
+            except Exception as e:
+                logger.warning("Failed to save chunks to SQLite: %s", e)
+        else:
+            # Fallback: save pickle if no session_id (backwards compat)
+            if self._chunk_store:
+                self._chunks_dir.mkdir(parents=True, exist_ok=True)
+                with open(self._chunks_dir / "chunk_store.pkl", "wb") as f:
+                    pickle.dump(self._chunk_store, f)
+
         logger.info("Indexes persisted to %s", self._index_dir)
 
     def clear(self) -> None:
@@ -249,8 +271,8 @@ class RAGPipeline:
             
         logger.info("Indexes cleared.")
 
-    def load_indexes(self) -> bool:
-        """Load pre-built indexes from disk."""
+    def load_indexes(self, session_id: str = None) -> bool:
+        """Load FAISS+BM25 from disk. Load chunk text from SQLite (replaces pickle)."""
         try:
             self._faiss = FAISSIndex()
             self._faiss.load(self._index_dir)
@@ -258,8 +280,61 @@ class RAGPipeline:
             self._bm25 = BM25Index()
             self._bm25.load(self._index_dir)
 
-            with open(self._chunks_dir / "chunk_store.pkl", "rb") as f:
-                self._chunk_store = pickle.load(f)
+            # Try loading chunks from SQLite first
+            chunk_store_loaded = False
+            if session_id:
+                try:
+                    from database import SessionLocal
+                    from database.models import DocumentChunk
+                    from chunking.smart_chunker import Chunk, ChunkStore
+                    db = SessionLocal()
+                    db_chunks = db.query(DocumentChunk).filter(
+                        DocumentChunk.session_id == session_id
+                    ).all()
+                    db.close()
+
+                    if db_chunks:
+                        child_chunks, parent_chunks = [], []
+                        child_to_parent, parent_to_children = {}, {}
+                        for dc in db_chunks:
+                            c = Chunk(
+                                chunk_id=dc.chunk_id,
+                                text=dc.text,
+                                document_id=dc.document_id,
+                                source_path=dc.source_path,
+                                page_number=dc.page_number,
+                                chunk_type=dc.chunk_type,
+                                parent_id=dc.parent_id,
+                                token_count=dc.token_count or 0,
+                                section_heading=dc.section_heading,
+                            )
+                            if dc.chunk_type == "child":
+                                child_chunks.append(c)
+                                if dc.parent_id:
+                                    child_to_parent[dc.chunk_id] = dc.parent_id
+                                    parent_to_children.setdefault(dc.parent_id, []).append(dc.chunk_id)
+                            else:
+                                parent_chunks.append(c)
+
+                        self._chunk_store = ChunkStore(
+                            child_chunks=child_chunks,
+                            parent_chunks=parent_chunks,
+                            child_to_parent=child_to_parent,
+                            parent_to_children=parent_to_children,
+                        )
+                        chunk_store_loaded = True
+                        logger.info("Loaded %d chunks from SQLite for session %s", len(db_chunks), session_id)
+                except Exception as e:
+                    logger.warning("SQLite chunk load failed: %s — trying pickle", e)
+
+            # Fallback to pickle if SQLite load failed
+            if not chunk_store_loaded:
+                pkl_path = self._chunks_dir / "chunk_store.pkl"
+                if pkl_path.exists():
+                    with open(pkl_path, "rb") as f:
+                        self._chunk_store = pickle.load(f)
+                else:
+                    raise FileNotFoundError("No chunk store found in SQLite or disk")
 
             self._hybrid = HybridRetriever(self._faiss, self._bm25)
             self._parent_retriever = ParentRetriever(self._chunk_store)
@@ -311,6 +386,8 @@ class RAGPipeline:
 
         # 3. Hybrid Retrieval (FAISS + BM25 → RRF)
         with StepTimer("Hybrid Retrieval"):
+            if not self._hybrid:
+                raise ValueError("Search index is unavailable. Please re-upload your document.")
             hybrid_results = self._hybrid.search(query_embedding, rewritten_query)
 
         if not hybrid_results:
@@ -416,40 +493,45 @@ class RAGPipeline:
 
         history_str = "\n".join([f"User: {q}\nAI: {a}" for q, a in history]) if history else "No previous history."
         with StepTimer("LLM Generation"):
-            if confidence.level == ConfidenceLevel.HIGH:
-                prompt = AnswerFormatter.HIGH_CONFIDENCE_PROMPT.format(
-                    context=context, query=rewritten_query,
-                    num_chunks=num_chunks, num_pages=unique_pages,
-                    history=history_str
-                )
-                llm_answer = groq.generate(
-                    system_prompt="You are a precise document Q&A assistant. Give thorough, detailed answers proportional to the available evidence.",
-                    user_prompt=prompt,
-                    model=model,
-                    max_tokens=dynamic_max_tokens,
-                )
-                answer = self._formatter.format_high_confidence(
-                    llm_answer, confidence.score, evidence_snippets, debug_info,
-                )
+            try:
+                if confidence.level == ConfidenceLevel.HIGH:
+                    prompt = AnswerFormatter.HIGH_CONFIDENCE_PROMPT.format(
+                        context=context, query=rewritten_query,
+                        num_chunks=num_chunks, num_pages=unique_pages,
+                        history=history_str
+                    )
+                    llm_answer = groq.generate(
+                        system_prompt="You are a precise document Q&A assistant. Give thorough, detailed answers proportional to the available evidence.",
+                        user_prompt=prompt,
+                        model=model,
+                        max_tokens=dynamic_max_tokens,
+                    )
+                    answer = self._formatter.format_high_confidence(
+                        llm_answer, confidence.score, evidence_snippets, debug_info,
+                    )
 
-            elif confidence.level == ConfidenceLevel.MEDIUM:
-                prompt = AnswerFormatter.MEDIUM_CONFIDENCE_PROMPT.format(
-                    context=context, query=rewritten_query, history=history_str
-                )
-                llm_response = groq.generate(
-                    system_prompt="You are a precise document Q&A assistant.",
-                    user_prompt=prompt,
-                    model=model,
-                    max_tokens=dynamic_max_tokens,
-                )
-                answer = self._formatter.format_medium_confidence(
-                    llm_response, confidence.score, evidence_snippets, debug_info,
-                )
+                elif confidence.level == ConfidenceLevel.MEDIUM:
+                    prompt = AnswerFormatter.MEDIUM_CONFIDENCE_PROMPT.format(
+                        context=context, query=rewritten_query, history=history_str
+                    )
+                    llm_response = groq.generate(
+                        system_prompt="You are a precise document Q&A assistant.",
+                        user_prompt=prompt,
+                        model=model,
+                        max_tokens=dynamic_max_tokens,
+                    )
+                    answer = self._formatter.format_medium_confidence(
+                        llm_response, confidence.score, evidence_snippets, debug_info,
+                    )
 
-            else:  # LOW
-                answer = self._formatter.format_low_confidence(
-                    confidence.score, debug_info,
-                )
+                else:  # LOW
+                    answer = self._formatter.format_low_confidence(
+                        confidence.score, debug_info,
+                    )
+            except Exception as e:
+                logger.error("LLM Generation failed: %s", e, exc_info=True)
+                answer = self._formatter.format_low_confidence(0.0, debug_info)
+                answer.answer = f"Error during generation: {str(e)}"
 
         # 9. Store in conversation memory
         self._memory.add_turn(
@@ -473,8 +555,9 @@ class RAGPipeline:
         import json as _json
 
         if not self._is_indexed:
-            if not self.load_indexes():
-                yield ("error", {"message": "No indexes found. Run ingest() first."})
+            logger.info("Index not in memory, attempting to load for session: %s", session_id)
+            if not self.load_indexes(session_id=session_id):
+                yield ("error", {"message": "No indexes found. Please upload a document for this session."})
                 return
 
         # Session management
@@ -489,12 +572,22 @@ class RAGPipeline:
         entity_tracker = self._get_entity_tracker(session_id)
         entity_tracker.track(question)
 
-        # 1–6: Retrieval pipeline (same as query())
-        history = self._memory.get_history(session_id)
-        rewriter = self._get_query_rewriter()
-        rewritten_query = rewriter.rewrite(question, history)
-        embedder = self._get_embedder()
-        query_embedding = embedder.encode_query(rewritten_query)
+        try:
+            # 1–6: Retrieval pipeline
+            history = self._memory.get_history(session_id)
+            rewriter = self._get_query_rewriter()
+            rewritten_query = rewriter.rewrite(question, history)
+            embedder = self._get_embedder()
+            query_embedding = embedder.encode_query(rewritten_query)
+        except Exception as e:
+            logger.error("Preprocessing failed: %s", e, exc_info=True)
+            yield ("error", {"message": f"Query processing failed: {str(e)}"})
+            return
+        
+        if not self._hybrid:
+            yield ("error", {"message": "Search index is unavailable. Please re-upload your document."})
+            return
+            
         hybrid_results = self._hybrid.search(query_embedding, rewritten_query)
 
         if not hybrid_results:
@@ -547,7 +640,14 @@ class RAGPipeline:
 
         context = "\n\n---\n\n".join(context_parts)
 
-        # Determine prompt based on confidence
+        # Safety check: if we have no context, don't even call LLM
+        if not context.strip():
+            logger.warning("Retrieval returned results but parent expansion yielded NO context!")
+            low_msg = self._formatter.LOW_CONFIDENCE_RESPONSE
+            yield ("token", {"token": low_msg})
+            yield ("done", {"points": [], "full_answer": low_msg, "confidence": "LOW", "score": confidence.score})
+            self._memory.add_turn(session_id, question, low_msg, "LOW", confidence.score)
+            return
         if confidence.level == ConfidenceLevel.LOW:
             low_msg = self._formatter.LOW_CONFIDENCE_RESPONSE
             yield ("token", {"token": low_msg})
@@ -559,35 +659,60 @@ class RAGPipeline:
         num_chunks = len(parent_contexts)
         unique_pages = len(set(p.parent_chunk.page_number for p in parent_contexts))
 
+        safe_context = context.replace("{", "{{").replace("}", "}}")
+        safe_query = rewritten_query.replace("{", "{{").replace("}", "}}")
+        safe_history = history_str.replace("{", "{{").replace("}", "}}")
+
         if confidence.level == ConfidenceLevel.HIGH:
             prompt = AnswerFormatter.HIGH_CONFIDENCE_PROMPT.format(
-                context=context, query=rewritten_query,
+                context=safe_context, query=safe_query,
                 num_chunks=num_chunks, num_pages=unique_pages,
-                history=history_str
+                history=safe_history
             )
         else:
             prompt = AnswerFormatter.MEDIUM_CONFIDENCE_PROMPT.format(
-                context=context, query=rewritten_query, history=history_str
+                context=safe_context, query=safe_query, history=safe_history
             )
 
         # Stream the LLM response
         groq = self._get_groq()
         full_answer = []
 
-        for token in groq.generate_stream(
-            system_prompt="You are a precise document Q&A assistant.",
-            user_prompt=prompt,
-            model=model,
-        ):
-            full_answer.append(token)
-            yield ("token", {"token": token})
+        try:
+            logger.info("Calling Groq stream...")
+            token_count = 0
+            for token in groq.generate_stream(
+                system_prompt="You are a precise document Q&A assistant.",
+                user_prompt=prompt,
+                model=model,
+            ):
+                full_answer.append(token)
+                token_count += 1
+                yield ("token", {"token": token})
+            
+            logger.info("Groq stream complete. Generated %d tokens", token_count)
+            
+            if token_count == 0:
+                logger.warning("Groq returned ZERO tokens!")
+                msg = "The model returned an empty response. This might be a temporary API issue."
+                yield ("token", {"token": msg})
+                full_answer.append(msg)
+
+        except Exception as e:
+            logger.error("LLM Generation failed: %s", e, exc_info=True)
+            yield ("error", {"message": f"LLM Generation failed: {str(e)}"})
+            return
 
         full_text = "".join(full_answer)
 
         # Extract citations for points
-        from llm.answer_formatter import extract_citations
-        citations = extract_citations(full_text)
-        points = [{"text": c.text_snippet[:150] if c.text_snippet else "", "page": c.page} for c in citations]
+        try:
+            from llm.answer_formatter import extract_citations
+            citations = extract_citations(full_text)
+            points = [{"text": c.text_snippet[:150] if c.text_snippet else "", "page": c.page} for c in citations]
+        except Exception as cit_err:
+            logger.warning("Citation extraction failed: %s", cit_err)
+            points = []
 
         yield ("done", {
             "points": points,
@@ -597,10 +722,13 @@ class RAGPipeline:
         })
 
         # Persist to memory
-        self._memory.add_turn(
-            session_id, question, full_text,
-            confidence.level.value, confidence.score, points=points,
-        )
+        try:
+            self._memory.add_turn(
+                session_id, question, full_text,
+                confidence.level.value, confidence.score, points=points,
+            )
+        except Exception as mem_err:
+            logger.warning("Failed to save to memory: %s", mem_err)
 
         logger.info("Stream response complete: level=%s score=%.4f", confidence.level.value, confidence.score)
 

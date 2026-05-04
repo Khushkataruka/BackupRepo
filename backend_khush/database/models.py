@@ -9,7 +9,7 @@ import uuid
 from datetime import datetime, timedelta
 
 from sqlalchemy import (
-    Column, String, Integer, Float, Text, DateTime, ForeignKey, Table, Boolean
+    Column, String, Integer, Float, Text, DateTime, ForeignKey, Table, Boolean, LargeBinary
 )
 from sqlalchemy.orm import relationship, declarative_base
 
@@ -48,12 +48,11 @@ class Document(Base):
     id = Column(String(36), primary_key=True, default=_uuid)
     user_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     filename = Column(String(255), nullable=False)
-    file_path = Column(Text, nullable=False)           # relative path under uploads/
-    file_size = Column(Integer, default=0)              # bytes
+    file_path = Column(Text, nullable=False)
+    file_size = Column(Integer, default=0)
     page_count = Column(Integer, default=0)
     uploaded_at = Column(DateTime, default=datetime.utcnow)
     expires_at = Column(DateTime, default=lambda: datetime.utcnow() + timedelta(days=30))
-
     # Relationships
     owner = relationship("User", back_populates="documents")
     sessions = relationship("ChatSession", secondary=session_documents, back_populates="documents")
@@ -72,6 +71,7 @@ class ChatSession(Base):
     owner = relationship("User", back_populates="sessions")
     documents = relationship("Document", secondary=session_documents, back_populates="sessions")
     turns = relationship("ChatTurn", back_populates="session", cascade="all, delete-orphan", order_by="ChatTurn.created_at")
+    chunks = relationship("DocumentChunk", back_populates="session", cascade="all, delete-orphan")
 
 
 class ChatTurn(Base):
@@ -87,3 +87,24 @@ class ChatTurn(Base):
 
     # Relationships
     session = relationship("ChatSession", back_populates="turns")
+
+
+class DocumentChunk(Base):
+    """Stores extracted text chunks per session — replaces pickle files on disk."""
+    __tablename__ = "document_chunks"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    chunk_id = Column(String(32), nullable=False, index=True)   # matches FAISS vector index id
+    session_id = Column(String(36), ForeignKey("chat_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
+    chunk_type = Column(String(10), nullable=False)              # "child" | "parent"
+    parent_id = Column(String(32), nullable=True, index=True)   # None for parent chunks
+    document_id = Column(String(32), nullable=False)
+    source_path = Column(Text, nullable=False)
+    page_number = Column(Integer, nullable=False)
+    text = Column(Text, nullable=False)
+    token_count = Column(Integer, default=0)
+    section_heading = Column(String(255), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    # Relationships
+    session = relationship("ChatSession", back_populates="chunks")

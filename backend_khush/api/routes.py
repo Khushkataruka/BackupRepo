@@ -34,22 +34,24 @@ router = APIRouter()
 # Shared pipeline dictionary (user_id -> RAGPipeline)
 _pipelines = {}
 
-def get_pipeline(user_id: str) -> RAGPipeline:
-    if user_id not in _pipelines:
+def get_pipeline(session_id: str) -> RAGPipeline:
+    """Get or create a RAG pipeline scoped to a specific chat session."""
+    if session_id not in _pipelines:
         from config.settings import get_settings
         settings = get_settings()
-        
-        # Configure pipeline for this specific user
         pipeline = RAGPipeline(debug=settings.api.debug)
-        
-        # Override storage paths to be user-specific
-        pipeline._index_dir = Path(settings.storage.index_dir) / user_id
-        pipeline._chunks_dir = Path(settings.storage.chunks_dir) / user_id
-        
-        pipeline.load_indexes()
-        _pipelines[user_id] = pipeline
-        
-    return _pipelines[user_id]
+        # Each session gets its own isolated index directory
+        pipeline._index_dir = Path(settings.storage.index_dir) / str(session_id)
+        pipeline._chunks_dir = Path(settings.storage.chunks_dir) / str(session_id)
+        pipeline.load_indexes(session_id=session_id)  # load chunks from SQLite
+        _pipelines[session_id] = pipeline
+    return _pipelines[session_id]
+
+def clear_pipeline(session_id: str) -> None:
+    """Remove a session's pipeline from cache and wipe its indexes."""
+    pipeline = _pipelines.pop(session_id, None)
+    if pipeline:
+        pipeline.clear()
 
 
 UPLOADS_DIR = Path("uploads")
@@ -78,10 +80,11 @@ class ChatRequest(BaseModel):
 @router.post("/upload", tags=["Documents"])
 async def upload_documents(
     files: List[UploadFile] = File(...),
+    session_id: Optional[str] = None,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Upload PDFs. Stores in per-user directory and records metadata in DB."""
+    """Upload PDFs. Stores in per-user directory, ingests ONLY the new files into session's index."""
     try:
         user_dir = _user_upload_dir(user.id)
         saved_paths = []
@@ -114,9 +117,13 @@ async def upload_documents(
 
         db.commit()
 
-        # Ingest the uploaded files into the pipeline
-        pipeline = get_pipeline(user.id)
-        result = pipeline.ingest(saved_paths, force=True)
+        # Ingest ONLY the newly uploaded files into the session-scoped pipeline
+        if session_id:
+            pipeline = get_pipeline(session_id)
+            result = pipeline.ingest(saved_paths, force=True, session_id=session_id)
+        else:
+            pipeline = get_pipeline(f"{user.id}_pending")
+            result = pipeline.ingest(saved_paths, force=True)  # no session yet, pickle fallback
 
         # Update page counts
         for doc in doc_records:
@@ -309,7 +316,39 @@ async def chat_stream(
 
     def event_generator():
         try:
-            pipeline = get_pipeline(user.id)
+            # Migrate pending pipeline (docs uploaded before session existed)
+            pending_key = f"{user.id}_pending"
+            if pending_key in _pipelines and session_id not in _pipelines:
+                old_pipeline = _pipelines.pop(pending_key)
+                _pipelines[session_id] = old_pipeline
+                
+                # Update the index/chunk dirs to session-scoped paths
+                from config.settings import get_settings
+                settings = get_settings()
+                old_index_dir = Path(settings.storage.index_dir) / pending_key
+                old_chunks_dir = Path(settings.storage.chunks_dir) / pending_key
+                new_index_dir = Path(settings.storage.index_dir) / str(session_id)
+                new_chunks_dir = Path(settings.storage.chunks_dir) / str(session_id)
+                
+                # Physically move the files if they exist
+                import shutil
+                if old_index_dir.exists() and not new_index_dir.exists():
+                    shutil.move(str(old_index_dir), str(new_index_dir))
+                    logger.info("Migrated index dir: %s -> %s", old_index_dir, new_index_dir)
+                else:
+                    new_index_dir.mkdir(parents=True, exist_ok=True)
+
+                if old_chunks_dir.exists() and not new_chunks_dir.exists():
+                    shutil.move(str(old_chunks_dir), str(new_chunks_dir))
+                    logger.info("Migrated chunks dir: %s -> %s", old_chunks_dir, new_chunks_dir)
+                else:
+                    new_chunks_dir.mkdir(parents=True, exist_ok=True)
+                
+                # Update the pipeline object
+                old_pipeline._index_dir = new_index_dir
+                old_pipeline._chunks_dir = new_chunks_dir
+
+            pipeline = get_pipeline(session_id)
 
             # Send session ID first
             yield f"event: session\ndata: {_json.dumps({'session_id': session_id})}\n\n"
@@ -323,22 +362,21 @@ async def chat_stream(
 
                 # Save turn to DB when stream completes
                 if event_type == "done":
-                    with next(get_db.__wrapped__()) if hasattr(get_db, '__wrapped__') else db as save_db:
-                        try:
-                            from database import SessionLocal
-                            save_db = SessionLocal()
-                            turn = ChatTurn(
-                                session_id=session_id,
-                                query=request.message,
-                                response=data.get("full_answer", ""),
-                                confidence=data.get("confidence", "MEDIUM"),
-                                score=data.get("score", 0.0),
-                            )
-                            save_db.add(turn)
-                            save_db.commit()
-                            save_db.close()
-                        except Exception as save_err:
-                            logger.warning("Failed to save stream turn: %s", save_err)
+                    try:
+                        from database import SessionLocal
+                        save_db = SessionLocal()
+                        turn = ChatTurn(
+                            session_id=session_id,
+                            query=request.message,
+                            response=data.get("full_answer", ""),
+                            confidence=data.get("confidence", "MEDIUM"),
+                            score=data.get("score", 0.0),
+                        )
+                        save_db.add(turn)
+                        save_db.commit()
+                        save_db.close()
+                    except Exception as save_err:
+                        logger.warning("Failed to save stream turn: %s", save_err)
 
         except Exception as e:
             logger.error("Stream chat failed: %s", e, exc_info=True)
@@ -418,7 +456,7 @@ async def delete_session(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Delete a chat session owned by the current user."""
+    """Delete a chat session and wipe its isolated document index."""
     session = db.query(ChatSession).filter(
         ChatSession.id == session_id,
         ChatSession.user_id == user.id,
@@ -429,6 +467,10 @@ async def delete_session(
 
     db.delete(session)
     db.commit()
+
+    # Wipe the session-scoped vector index so old docs don't linger
+    clear_pipeline(session_id)
+
     return {"message": "Session deleted", "session_id": session_id}
 
 
@@ -485,18 +527,30 @@ async def get_pdf_page(page: int = 1, highlight: str = ""):
         pg = doc[page - 1]
 
         if highlight and highlight.strip():
-            search_terms = [highlight.strip()]
-            words = highlight.strip().split()
-            if len(words) > 4:
+            import re as _re
+            # Split the evidence text into individual sentences for surgical highlighting
+            raw = highlight.strip()
+            sentences = _re.split(r'(?<=[.!?])\s+', raw)
+            # Also try the full text and 4-gram windows as fallback
+            search_terms = [raw] + sentences
+            if len(raw.split()) > 4:
+                words = raw.split()
                 for i in range(len(words) - 3):
                     search_terms.append(" ".join(words[i:i+4]))
+
+            found_any = False
             for term in search_terms:
+                term = term.strip()
+                if len(term) < 8:
+                    continue
                 rects = pg.search_for(term, quads=False)
                 for rect in rects:
+                    found_any = True
                     annot = pg.add_highlight_annot(rect)
-                    annot.set_colors(stroke=(1, 0.9, 0.2))
-                    annot.set_opacity(0.45)
+                    annot.set_colors(stroke=(1, 0.85, 0.0))   # vivid yellow
+                    annot.set_opacity(0.6)
                     annot.update()
+
 
         try:
             for img_info in pg.get_image_info(xrefs=True):
@@ -539,10 +593,18 @@ async def get_pdf_page(page: int = 1, highlight: str = ""):
         except Exception:
             pass
 
-        pix = pg.get_pixmap(dpi=180)
-        img_bytes = pix.tobytes("png")
+        # Finalize and return as PDF bytes
+        pdf_bytes = doc.write()
         doc.close()
-        return Response(content=img_bytes, media_type="image/png")
+        
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": "inline",
+                "Access-Control-Allow-Origin": "*",
+            }
+        )
 
     except HTTPException:
         raise

@@ -1,142 +1,54 @@
-# PowerMind RAG Pipeline
+# PowerMind — Enterprise Knowledge RAG
 
-A high-performance full-stack Retrieval-Augmented Generation (RAG) application with persistent chat history and streaming responses. It features a React frontend with Perplexity-style inline citations and a FastAPI Python backend powered by Groq LLMs and SentenceTransformers.
+PowerMind is a state-of-the-art, multi-user Retrieval-Augmented Generation (RAG) web application built specifically for highly accurate analysis of complex financial reports, PDFs, and documents.
 
-## 🚀 Features
+This project was evolved from a basic prototype into a secure, full-stack, production-ready system featuring multi-user isolation, advanced layout-aware PDF extraction, dynamic evidence highlighting, and real-time LLM streaming.
 
-- **Streaming Responses**: Real-time token-by-token streaming with a ChatGPT-style blinking cursor, powered by Server-Sent Events (SSE).
-- **Persistent Chat History**: All conversations are saved to disk and can be resumed instantly from the sidebar without re-parsing documents.
-- **Multi-Document Upload**: Upload multiple PDFs simultaneously via the sidebar or the in-chat paperclip attachment button. The system performs multi-hop reasoning across all indexed documents.
-- **Smart Citations**: Inline hovering citation badges that jump to the exact PDF page and highlight source text, with per-document attribution.
-- **Document Management**: Uploaded documents appear as removable chips above the chat input. Documents can be removed (with automatic re-indexing) until they are used in a query.
-- **Per-Session Document Tracking**: Each chat session remembers which documents were uploaded. Switching between chats restores the correct document list.
-- **Multi-Model Support**: Dynamically switch between Llama 3.3 70B, Llama 3.1 8B, Gemma 2, and more from the input bar.
-- **Intelligent Reranking**: Cross-encoder models for precise semantic search and confidence scoring.
+---
 
-## 🧠 Architecture & Pipeline
+## 🏗️ Technical Stack & Architecture
 
-When a document is uploaded and a question is asked, the system executes the following pipeline:
+### 1. Frontend Architecture
+* **Stack:** React, Vite, Vanilla CSS
+* **Design System:** Custom Glassmorphism UI, Responsive CSS Flexbox/Grid
+* **Key Components:**
+  * **AuthPage:** Secure JWT-based login and registration interface.
+  * **ChatInterface:** Real-time conversational UI supporting Server-Sent Events (SSE) for streaming text. Includes a dynamically split viewer to view PDFs side-by-side with chat.
+  * **Evidence Viewer:** Renders top-5 retrieved context chunks and allows users to click citations to instantly view the exact source page with red bounding-box highlights.
 
-1. **Ingestion & OCR**: 
-   - PDFs are processed locally. If a page is scanned, **EasyOCR** extracts the raw text.
-   - A fast LLM structure pass cleans the messy OCR output and formats it into pristine Markdown.
-2. **Smart Chunking**: 
-   - The document is split using a Parent-Child strategy. Small child chunks (300 tokens) are used for precise searching, while large parent chunks (1200 tokens) are passed to the LLM for broader context.
-3. **Hybrid Retrieval**:
-   - **Dense Search**: `intfloat/e5-large-v2` handles semantic meaning.
-   - **Sparse Search**: `BM25` handles exact keyword matching.
-   - Results are fused using Reciprocal Rank Fusion (RRF).
-4. **Cross-Encoder Reranking**:
-   - The fused chunks are scored and re-ordered by a strict `ms-marco-MiniLM-L-6-v2` cross-encoder to eliminate irrelevant context.
-5. **Confidence Scoring & Generation**:
-   - The system calculates a confidence score. If the score is high, the LLM generates a precise answer with inline citations (`[pX]`) mapped to exact source pages.
-6. **Streaming Delivery**:
-   - Tokens are streamed in real-time via SSE. Citations are extracted after generation completes and persisted alongside the conversation turn.
+### 2. Backend API & Security
+* **Stack:** FastAPI, Uvicorn, Python 3.13
+* **Security Layer:** 
+  * `python-jose` for JWT generation and verification.
+  * `bcrypt` for secure, salted password hashing.
+  * Dependency Injection for route-level authentication.
+* **Database:** `SQLAlchemy` with `SQLite` (`powermind.db`). Manages User profiles, Chat Sessions, Chat Turns (history), and Document Metadata.
+* **Multi-User Isolation:** Each user's uploaded documents and vector indexes are strictly segregated in isolated directories on disk to ensure absolute data privacy.
 
-## 🛠️ Prerequisites
+### 3. Advanced Document Ingestion (The Pipeline)
+* **Text & Table Extraction:** `pdfplumber`
+  * Upgraded from PyMuPDF to explicitly use `pdfplumber`'s layout-aware parsing. This prevents complex financial tables and multi-column pages from being "flattened", preserving grid layouts so the LLM can read data accurately.
+* **Scanned Document Fallback:** `EasyOCR` + `PyMuPDF` (fitz)
+  * PyMuPDF handles page rasterization, while a localized PyTorch EasyOCR model kicks in if a page is entirely image-based.
+* **Document Lifecycle:** Automated 30-day expiry cleanup task running on the server.
 
-- [Git](https://git-scm.com/)
-- [Node.js](https://nodejs.org/) (v18 or higher)
-- [Python](https://www.python.org/) (v3.10 or higher)
+### 4. Hybrid Retrieval & Reranking
+* **Dense Search:** `FAISS` with HuggingFace embeddings (`all-MiniLM-L6-v2`) for semantic similarity.
+* **Sparse Search:** `BM25` for exact-keyword matching (crucial for financial metrics and specific names).
+* **Reranker:** Cross-Encoder (`ms-marco-MiniLM-L-6-v2`) to intelligently sort and combine sparse/dense results.
+* **Context Expansion:** Dynamically retrieves "parent" chunks surrounding the highly-ranked "child" snippets to ensure the LLM never lacks context.
 
-## 📦 Installation & Setup
+### 5. LLM Generation & Formatting
+* **Provider:** `Groq` API
+* **Models:** Native integration with `Llama 3.3 70B`, `Llama 3.1 8B`, and `Gemma 2 9B`.
+* **Dynamic Generation:** Calculates optimal `max_tokens` dynamically based on the length of the retrieved context.
+* **Answer Formatter:** Enforces a rigid structure where the LLM must provide inline citations (e.g., `[p4]`), refuses to hallucinate ("Not found in the document"), and securely extracts a **✨ Final Short Answer** summary for the UI.
 
-### 1. Clone the Repository
-```bash
-git clone https://github.com/Powermind-Hackathon/ps2_daredevils.git
-cd ps2_daredevils
-```
+---
 
-### 2. Set Up the Backend
-```bash
-cd backend_khush
+## 🚀 Key Milestones & Fixes Achieved
 
-# Create and activate a virtual environment
-python -m venv venv
-
-# On Windows:
-venv\Scripts\activate
-# On macOS/Linux:
-source venv/bin/activate
-
-# Install dependencies
-pip install -r requirements.txt
-```
-
-### 3. Configure Environment Variables
-Create a `.env` file inside `backend_khush/`:
-```text
-GROQ_API_KEY=your_groq_api_key_here
-GEMINI_API_KEY=your_google_api_key_here  # Optional
-```
-*Get a free Groq API key from [console.groq.com](https://console.groq.com).*
-
-### 4. Start the Backend Server
-```bash
-python main.py
-```
-*Runs on `http://127.0.0.1:8000`.*
-
-### 5. Set Up and Start the Frontend
-Open a **new terminal** (keep the backend running):
-```bash
-cd frontend
-npm install
-npm run dev
-```
-*Runs on `http://localhost:5173`. Open this URL in your browser.*
-
-## 📡 API Endpoints
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| `POST` | `/chat` | Send a message (non-streaming) |
-| `POST` | `/chat/stream` | Send a message (SSE streaming) |
-| `POST` | `/upload` | Upload one or more PDF files |
-| `GET` | `/upload/list` | List all uploaded documents |
-| `DELETE` | `/upload/{filename}` | Remove a document and re-index |
-| `GET` | `/sessions` | List all saved chat sessions |
-| `GET` | `/sessions/{id}` | Retrieve full conversation history |
-| `DELETE` | `/sessions/{id}` | Delete a chat session |
-| `GET` | `/models` | List available LLM models |
-| `GET` | `/health` | System health check |
-
-## ⚙️ Configuration
-Advanced RAG parameters (chunk sizes, confidence thresholds, embedding models) can be modified in `backend_khush/config/config.yaml`.
-
-## 📁 Project Structure
-```
-PowerMind/
-├── README.md
-├── backend_khush/
-│   ├── main.py              # FastAPI entry point
-│   ├── api/
-│   │   ├── server.py         # App lifecycle & CORS
-│   │   ├── routes.py         # All API endpoints
-│   │   └── schemas.py        # Pydantic models
-│   ├── pipeline/
-│   │   └── rag_pipeline.py   # Core RAG orchestrator (query + stream)
-│   ├── llm/
-│   │   ├── groq_client.py    # Groq API client (sync + stream)
-│   │   └── answer_formatter.py
-│   ├── memory/
-│   │   └── conversation.py   # Session persistence (JSON)
-│   ├── embedding/            # E5-large-v2 embedder
-│   ├── retrieval/            # FAISS + BM25 hybrid search
-│   ├── chunking/             # Parent-child chunking
-│   ├── reranking/            # Cross-encoder reranker
-│   ├── confidence/           # Multi-signal confidence scorer
-│   ├── ingestion/            # PDF parsing & OCR
-│   ├── config/               # YAML configuration
-│   └── requirements.txt
-└── frontend/
-    ├── index.html
-    ├── package.json
-    └── src/
-        ├── App.jsx            # State management & streaming
-        ├── index.css          # Full design system
-        └── components/
-            ├── Navbar.jsx
-            ├── Sidebar.jsx    # Chat history & upload zone
-            └── ChatInterface.jsx  # Messages, citations & input
-```
+1. **Multi-User Migration:** Migrated the app from a global state to a secure `JWT` authentication system. The RAG pipeline was refactored to lazily initialize per-user instances on the fly.
+2. **Visual Evidence Highlighting:** Implemented a system where PyMuPDF draws solid red bounding-boxes over exact images and charts on the server, returning a rendered PNG for the frontend to display beside the chat.
+3. **Streaming State Fixes:** Resolved complex bugs regarding Server-Sent Events (SSE), ensuring that the final, accumulated stream chunks were properly captured and written to the SQLite database so historical chats remain visible.
+4. **Layout-Aware PDF Reading:** Addressed the inability to read financial tables by replacing the text-extraction engine with `pdfplumber`, securing state-of-the-art accuracy on Adani's complex financial reports.

@@ -44,7 +44,7 @@ class Embedder:
     def dimension(self) -> int:
         """Return the embedding dimensionality."""
         if self._dim is None:
-            self._dim = self.model.get_sentence_embedding_dimension()
+            self._dim = self.model.get_embedding_dimension()
         return self._dim
 
     def encode_passages(self, texts: List[str], show_progress: bool = True) -> np.ndarray:

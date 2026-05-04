@@ -95,7 +95,20 @@ function Sidebar({ isOpen, config, setConfig, onNewChat, chatHistory, activeSess
               <div style={{ flex: 1, minWidth: 0 }}>
                 <p className="uploaded-file-name">{doc.name}</p>
               </div>
-              <CheckCircle size={14} style={{ color: '#10B981', flexShrink: 0 }} />
+              <button
+                onClick={() => onRemoveDoc(doc.name)}
+                title="Remove document"
+                style={{
+                  background: 'none', border: 'none', cursor: 'pointer',
+                  color: '#EF4444', padding: '2px 4px', borderRadius: '4px',
+                  display: 'flex', alignItems: 'center', flexShrink: 0,
+                  opacity: 0.7, transition: 'opacity 0.15s',
+                }}
+                onMouseEnter={e => e.currentTarget.style.opacity = 1}
+                onMouseLeave={e => e.currentTarget.style.opacity = 0.7}
+              >
+                <Trash2 size={14} />
+              </button>
             </div>
           ))}
         </div>

@@ -10,7 +10,6 @@ function ChatInterface({ messages, onSendMessage, isTyping, onCitationClick, pdf
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [models, setModels] = useState({ cloud: [], local: [] });
   const modelMenuRef = useRef(null);
-  const [pdfZoom, setPdfZoom] = useState(1.25);
   const [pdfImageUrl, setPdfImageUrl] = useState(null);
   const [pdfLoading, setPdfLoading] = useState(false);
 
@@ -169,19 +168,78 @@ function ChatInterface({ messages, onSendMessage, isTyping, onCitationClick, pdf
 
     const renderInlineCitations = (text) => {
       if (!text) return null;
-      const parts = text.split(/(\[p\d+\])/g);
+
+      // Process line by line for block-level elements (headings, lists)
+      const lines = text.split('\n');
+      const elements = [];
+      let listBuffer = [];
+
+      const flushList = (key) => {
+        if (listBuffer.length > 0) {
+          elements.push(
+            <ul key={`list-${key}`} style={{ paddingLeft: '1.4rem', margin: '0.3rem 0' }}>
+              {listBuffer.map((item, i) => (
+                <li key={i} style={{ marginBottom: '0.2rem' }}>{renderInlineMarkdown(item)}</li>
+              ))}
+            </ul>
+          );
+          listBuffer = [];
+        }
+      };
+
+      lines.forEach((line, idx) => {
+        const headingMatch = line.match(/^(#{1,3})\s+(.*)/);
+        const bulletMatch = line.match(/^[-*]\s+(.*)/);
+        const numberedMatch = line.match(/^\d+\.\s+(.*)/);
+
+        if (headingMatch) {
+          flushList(idx);
+          const level = headingMatch[1].length;
+          const sizes = { 1: '1.1rem', 2: '1rem', 3: '0.95rem' };
+          elements.push(
+            <div key={idx} style={{ fontWeight: 700, fontSize: sizes[level] || '1rem', color: 'var(--text-primary)', margin: '0.5rem 0 0.2rem' }}>
+              {renderInlineMarkdown(headingMatch[2])}
+            </div>
+          );
+        } else if (bulletMatch || numberedMatch) {
+          listBuffer.push((bulletMatch || numberedMatch)[1]);
+        } else {
+          flushList(idx);
+          if (line.trim()) {
+            elements.push(<div key={idx} style={{ marginBottom: '0.25rem' }}>{renderInlineMarkdown(line)}</div>);
+          } else {
+            elements.push(<div key={idx} style={{ height: '0.4rem' }} />);
+          }
+        }
+      });
+      flushList('end');
+      return <>{elements}</>;
+    };
+
+    // Inline markdown: bold, italic, citations [pN]
+    const renderInlineMarkdown = (text) => {
+      if (!text) return null;
+      // Split on bold (**text**), italic (*text*), and citations [pN]
+      const parts = text.split(/(\*\*[^*]+\*\*|\*[^*]+\*|\[p\d+\])/g);
       return parts.map((part, idx) => {
-        const match = part.match(/\[p(\d+)\]/);
-        if (match) {
-          const pageNum = parseInt(match[1]);
+        if (part.startsWith('**') && part.endsWith('**')) {
+          return <strong key={idx}>{part.slice(2, -2)}</strong>;
+        }
+        if (part.startsWith('*') && part.endsWith('*')) {
+          return <em key={idx}>{part.slice(1, -1)}</em>;
+        }
+        const citMatch = part.match(/\[p(\d+)\]/);
+        if (citMatch) {
+          const pageNum = parseInt(citMatch[1]);
           const relatedEvidence = evidence?.find(e => e.page === pageNum);
           const relatedPoint = points?.find(p => p.page === pageNum);
-          let snippet = relatedEvidence?.text || relatedPoint?.text || "";
+          const snippet = relatedEvidence?.text || relatedPoint?.text || '';
           return <SourceBadge key={idx} pages={[pageNum]} snippet={snippet} onCitClick={onCitClick} />;
         }
         return <span key={idx}>{part}</span>;
       });
     };
+
 
     // Separate Final Short Answer if present
     let finalShortAnswer = null;
@@ -309,36 +367,22 @@ function ChatInterface({ messages, onSendMessage, isTyping, onCitationClick, pdf
               <button onClick={() => onCitationClick(activePdfPage + 1, searchQuery)} className="pdf-nav-btn" title="Next page">
                 <ChevronRight size={14} />
               </button>
-              <button onClick={() => setPdfZoom(z => Math.max(0.5, z - 0.15))} className="pdf-nav-btn" title="Zoom out">
-                <ZoomOut size={14} />
-              </button>
-              <button onClick={() => setPdfZoom(z => Math.min(2.5, z + 0.15))} className="pdf-nav-btn" title="Zoom in">
-                <ZoomIn size={14} />
-              </button>
-              <button onClick={onClosePdf} className="pdf-close-btn" title="Close">
-                <X size={14} />
+              <button onClick={onClosePdf} className="pdf-close-btn" title="Close Preview">
+                <X size={16} />
               </button>
             </div>
           </div>
-          <div className="pdf-image-container">
-            {pdfImageUrl && (
-              <img
-                src={pdfImageUrl}
-                alt={`PDF Page ${activePdfPage}`}
-                style={{
-                  width: `${pdfZoom * 100}%`,
-                  maxWidth: 'none',
-                  height: 'auto',
-                  borderRadius: '8px',
-                  boxShadow: '0 2px 12px rgba(0,0,0,0.08)',
-                  transition: 'width 0.2s ease',
-                }}
-                onError={() => setPdfImageUrl(null)}
+          <div className="pdf-viewer-container" style={{ flex: 1, overflow: 'hidden', borderRadius: '12px', background: 'white', boxShadow: '0 4px 20px rgba(0,0,0,0.08)' }}>
+            {pdfImageUrl ? (
+              <iframe
+                src={`${pdfImageUrl}#toolbar=0&navpanes=0&view=FitH`}
+                className="pdf-iframe"
+                title="PDF Viewer"
+                style={{ width: '100%', height: '100%', border: 'none' }}
               />
-            )}
-            {!pdfImageUrl && (
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%', color: 'var(--text-secondary)', fontSize: '0.9rem' }}>
-                Unable to load page preview
+            ) : (
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%', color: 'var(--text-secondary)' }}>
+                {pdfLoading ? <div className="spinner-small" /> : "Select a citation to view the source document"}
               </div>
             )}
           </div>

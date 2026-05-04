@@ -18,4 +18,5 @@ if __name__ == "__main__":
         host=settings.api.host,
         port=settings.api.port,
         reload=True,
+        reload_dirs=["api", "pipeline", "ingestion", "retrieval", "chunking", "embedding", "reranking", "llm", "memory", "database"],
     )
