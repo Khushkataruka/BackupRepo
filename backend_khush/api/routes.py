@@ -503,6 +503,7 @@ async def list_models():
             {"id": "llama-3.1-8b-instant", "name": "Llama 3.1 8B", "provider": "groq", "icon": "🦙"},
             {"id": "gemma2-9b-it", "name": "Gemma 2 9B", "provider": "groq", "icon": "✨"},
             {"id": "llama-3.3-70b-versatile", "name": "Llama 3.3 70B", "provider": "groq", "icon": "🦙"},
+            {"id": "gemini-2.5-flash", "name": "Gemini 2.5 Flash", "provider": "google", "icon": "🚀"},
         ],
         "local": []
     }

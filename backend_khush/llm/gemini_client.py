@@ -131,3 +131,36 @@ class GeminiClient:
                 time.sleep(wait)
 
         raise RuntimeError("Gemini generation failed after retries")
+
+    def generate_stream(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        model: Optional[str] = None,
+        temperature: Optional[float] = None,
+        max_tokens: Optional[int] = None,
+    ):
+        """Generate a streaming completion."""
+        model_name = model or self.primary_model
+        temp = temperature if temperature is not None else self.temperature
+        tokens = max_tokens or self.max_tokens
+
+        generation_config = genai.types.GenerationConfig(
+            temperature=temp,
+            max_output_tokens=tokens,
+        )
+
+        gemini_model = genai.GenerativeModel(
+            model_name=model_name,
+            system_instruction=system_prompt,
+            generation_config=generation_config
+        )
+
+        try:
+            response = gemini_model.generate_content(user_prompt, stream=True)
+            for chunk in response:
+                if chunk.text:
+                    yield chunk.text
+        except Exception as e:
+            logger.error("Gemini stream error (model=%s): %s", model_name, e)
+            yield f" [Error: {str(e)}]"

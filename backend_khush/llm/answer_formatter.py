@@ -51,10 +51,39 @@ def extract_citations(text: str) -> List[Citation]:
 class AnswerFormatter:
     """Formats responses based on confidence level."""
 
+    # Strict system prompt for financial & numerical queries
+    FINANCIAL_AUDITOR_SYSTEM_PROMPT = (
+        "You are a professional financial auditor performing literal document extraction. "
+        "Numbers, units (cr, mn, %), and dates are the MOST IMPORTANT part of your task. "
+        "Rules you must NEVER break:\n"
+        "1. If you find a number in the context, quote it EXACTLY as written. "
+        "   Do NOT round it. Do NOT say 'roughly' or 'approximately'.\n"
+        "2. If the context says '7,688 cr', your answer MUST say '7,688 cr' — not '7.7K cr' or '~7700 cr'.\n"
+        "3. If asked for a comparison, ONLY use numbers explicitly present in the provided text.\n"
+        "4. If a figure is NOT present, write: 'Not found in the document.' — never infer or guess.\n"
+        "5. Every factual statement MUST end with a [pX] citation for the page it came from."
+    )
+
+    # General system prompt for non-financial queries
+    GENERAL_SYSTEM_PROMPT = (
+        "You are a precise document Q&A assistant. Give thorough, detailed answers proportional "
+        "to the available evidence. Never use information outside the provided context."
+    )
+
     HIGH_CONFIDENCE_PROMPT = """You are a precise document assistant. Your ONLY source of truth \
 is the context provided below — do NOT use any outside knowledge.
 
 ════════════════════════════════════════════════════════
+CHAIN OF THOUGHT (internal reasoning)
+════════════════════════════════════════════════════════
+Before writing your final answer, think step-by-step inside a <think> block:
+<think>
+1. What is the user actually asking for?
+2. Which pages/chunks in the context contain the relevant data?
+3. Are there any numbers, tables or comparisons? List them verbatim.
+4. What is the best structure for my answer?
+</think>
+
 ════════════════════════════════════════════════════════
 CITATION RULES  (non-negotiable)
 ════════════════════════════════════════════════════════
@@ -68,6 +97,18 @@ CITATION RULES  (non-negotiable)
   "Not found in the document." — never guess or infer.
 
 ════════════════════════════════════════════════════════
+NUMERICS & FINANCIAL TABLES  (strict extraction mode)
+════════════════════════════════════════════════════════
+• Quote ALL figures VERBATIM — exactly as they appear in the text.
+  Do NOT round, abbreviate, or reformat (e.g. if context says '7,688 cr', write '7,688 cr').
+• Do NOT use words like 'roughly', 'approximately', 'around', or 'about' for any number.
+• If multiple figures exist for the same metric (e.g. standalone vs consolidated),
+  report EACH separately with its own citation.
+• If asked about a table, reproduce the key rows as a markdown table with exact values.
+• If the figure cannot be located in the context, write:
+  "Not found in the document."
+
+════════════════════════════════════════════════════════
 ANSWER LENGTH & DEPTH
 ════════════════════════════════════════════════════════
 • Scale answer length dynamically to the richness of the context:
@@ -76,15 +117,6 @@ ANSWER LENGTH & DEPTH
   - Rich context (6+ chunks)      → extremely thorough and lengthy answer, 600-1000+ words; use
     headings (##) and bullet points to organise multiple sub-topics.
 • Never truncate when relevant detail remains in the context. Extract every useful detail.
-
-════════════════════════════════════════════════════════
-NUMERIC & TABLE QUESTIONS
-════════════════════════════════════════════════════════
-• Quote exact figures from the context verbatim (do not round or reformat).
-• If multiple figures exist for the same metric (e.g. standalone vs consolidated),
-  report each one separately with its own citation.
-• If the figure cannot be located in the context, write:
-  "Not found in the document."
 
 ════════════════════════════════════════════════════════
 STRUCTURE

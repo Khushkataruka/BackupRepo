@@ -102,6 +102,12 @@ class RAGPipeline:
             self._groq = GroqClient()
         return self._groq
 
+    def _get_gemini(self):
+        if getattr(self, "_gemini", None) is None:
+            from llm.gemini_client import GeminiClient
+            self._gemini = GeminiClient()
+        return self._gemini
+
     def _get_reranker(self) -> Reranker:
         if self._reranker is None:
             self._reranker = Reranker()
@@ -493,7 +499,10 @@ class RAGPipeline:
             }
 
         # 8. Generate response based on confidence level
-        groq = self._get_groq()
+        if "gemini" in model.lower():
+            llm = self._get_gemini()
+        else:
+            llm = self._get_groq()
 
         # Dynamic max_tokens: scale output length based on context richness
         # Keep tokens modest — the prompt already instructs proportional length
@@ -520,6 +529,16 @@ class RAGPipeline:
         top_k_str += "\n---\n\n"
         
         with StepTimer("LLM Generation"):
+            # Choose system prompt: financial auditor for numeric queries, general otherwise
+            is_numeric_q = self._hybrid._is_numerical_query(rewritten_query) if self._hybrid else False
+            system_prompt = (
+                AnswerFormatter.FINANCIAL_AUDITOR_SYSTEM_PROMPT
+                if is_numeric_q
+                else AnswerFormatter.GENERAL_SYSTEM_PROMPT
+            )
+            if is_numeric_q:
+                logger.info("Financial auditor system prompt activated for numeric query")
+
             try:
                 if confidence.level == ConfidenceLevel.HIGH:
                     prompt = AnswerFormatter.HIGH_CONFIDENCE_PROMPT.format(
@@ -527,8 +546,8 @@ class RAGPipeline:
                         num_chunks=num_chunks, num_pages=unique_pages,
                         history=history_str
                     )
-                    llm_answer = groq.generate(
-                        system_prompt="You are a precise document Q&A assistant. Give thorough, detailed answers proportional to the available evidence.",
+                    llm_answer = llm.generate(
+                        system_prompt=system_prompt,
                         user_prompt=prompt,
                         model=model,
                         max_tokens=dynamic_max_tokens,
@@ -541,8 +560,8 @@ class RAGPipeline:
                     prompt = AnswerFormatter.MEDIUM_CONFIDENCE_PROMPT.format(
                         context=context, query=rewritten_query, history=history_str
                     )
-                    llm_response = groq.generate(
-                        system_prompt="You are a precise document Q&A assistant.",
+                    llm_response = llm.generate(
+                        system_prompt=system_prompt,
                         user_prompt=prompt,
                         model=model,
                         max_tokens=dynamic_max_tokens,
@@ -723,11 +742,15 @@ class RAGPipeline:
             )
 
         # Stream the LLM response
-        groq = self._get_groq()
+        if "gemini" in model.lower():
+            llm = self._get_gemini()
+        else:
+            llm = self._get_groq()
+            
         full_answer = []
 
         try:
-            logger.info("Calling Groq stream...")
+            logger.info("Calling %s stream...", model)
             
             top_k_str = "**Top Retrieved Sources used for generation:**\n\n"
             for pc in parent_contexts:
@@ -739,8 +762,18 @@ class RAGPipeline:
             full_answer.append(top_k_str)
             
             token_count = 0
-            for token in groq.generate_stream(
-                system_prompt="You are a precise document Q&A assistant.",
+            # Choose system prompt based on query type (mirrored from non-streaming path)
+            is_numeric_q = self._hybrid._is_numerical_query(rewritten_query) if self._hybrid else False
+            stream_system_prompt = (
+                AnswerFormatter.FINANCIAL_AUDITOR_SYSTEM_PROMPT
+                if is_numeric_q
+                else AnswerFormatter.GENERAL_SYSTEM_PROMPT
+            )
+            if is_numeric_q:
+                logger.info("Financial auditor system prompt activated for streaming query")
+
+            for token in llm.generate_stream(
+                system_prompt=stream_system_prompt,
                 user_prompt=prompt,
                 model=model,
             ):
@@ -748,10 +781,10 @@ class RAGPipeline:
                 token_count += 1
                 yield ("token", {"token": token})
             
-            logger.info("Groq stream complete. Generated %d tokens", token_count)
+            logger.info("%s stream complete. Generated %d tokens", model, token_count)
             
             if token_count == 0:
-                logger.warning("Groq returned ZERO tokens!")
+                logger.warning("%s returned ZERO tokens!", model)
                 msg = "The model returned an empty response. This might be a temporary API issue."
                 yield ("token", {"token": msg})
                 full_answer.append(msg)

@@ -22,6 +22,7 @@ function ChatInterface({ messages, onSendMessage, isTyping, onCitationClick, pdf
             { id: 'llama-3.3-70b-versatile', name: 'Llama 3.3 70B', provider: 'groq', icon: '🦙' },
             { id: 'llama-3.1-8b-instant', name: 'Llama 3.1 8B', provider: 'groq', icon: '🦙' },
             { id: 'gemma2-9b-it', name: 'Gemma 2 9B', provider: 'groq', icon: '✨' },
+            { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash', provider: "google", icon: "🚀" }
           ],
           local: []
         });
@@ -375,7 +376,7 @@ function ChatInterface({ messages, onSendMessage, isTyping, onCitationClick, pdf
           <div className="pdf-viewer-container" style={{ flex: 1, overflow: 'hidden', borderRadius: '12px', background: 'white', boxShadow: '0 4px 20px rgba(0,0,0,0.08)' }}>
             {pdfImageUrl ? (
               <iframe
-                src={`${pdfImageUrl}#toolbar=0&navpanes=0&view=FitH`}
+                src={`${pdfImageUrl}#page=${activePdfPage}`}
                 className="pdf-iframe"
                 title="PDF Viewer"
                 style={{ width: '100%', height: '100%', border: 'none' }}
