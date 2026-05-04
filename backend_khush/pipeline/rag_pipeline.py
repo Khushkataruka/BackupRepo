@@ -38,9 +38,9 @@ from embedding.embedder import Embedder
 from retrieval.faiss_index import FAISSIndex
 from retrieval.bm25_index import BM25Index
 from retrieval.hybrid import HybridRetriever
-from retrieval.parent_retriever import ParentRetriever
+from retrieval.parent_retriever import ParentRetriever, ParentContext
 from reranking.reranker import Reranker
-from confidence.scorer import ConfidenceScorer, ConfidenceLevel, RawScores
+from confidence.scorer import ConfidenceScorer, ConfidenceLevel, RawScores, ConfidenceResult
 from llm.groq_client import GroqClient
 from llm.query_rewriter import QueryRewriter
 from llm.grounding_guard import GroundingGuard
@@ -384,55 +384,75 @@ class RAGPipeline:
         with StepTimer("Query Embedding"):
             query_embedding = embedder.encode_query(rewritten_query)
 
-        # 3. Hybrid Retrieval (FAISS + BM25 → RRF)
-        with StepTimer("Hybrid Retrieval"):
-            if not self._hybrid:
-                raise ValueError("Search index is unavailable. Please re-upload your document.")
-            hybrid_results = self._hybrid.search(query_embedding, rewritten_query)
-
-        if not hybrid_results:
-            logger.warning("No retrieval results")
-            answer = self._formatter.format_low_confidence(0.0)
-            self._memory.add_turn(session_id, question, answer.answer, "LOW", 0.0)
-            return answer
-
-        # Collect individual scores for confidence
-        chunk_ids = [r.chunk_id for r in hybrid_results]
-        dense_scores = [r.dense_score for r in hybrid_results if r.dense_score is not None]
-        sparse_scores = [r.sparse_score for r in hybrid_results if r.sparse_score is not None]
-
-        # 4. Get chunk texts for reranking
-        chunk_texts = []
-        for cid in chunk_ids:
-            chunk = self._chunk_store.get_chunk_by_id(cid)
-            chunk_texts.append(chunk.text if chunk else "")
-
-        # 5. Reranking
-        reranker = self._get_reranker()
-        with StepTimer("Reranking"):
-            rerank_results = reranker.rerank(rewritten_query, chunk_ids, chunk_texts)
-            reranker_scores = [r.reranker_score for r in rerank_results]
-
-        # 6. Confidence Scoring
-        raw_scores = RawScores(
-            dense_scores=dense_scores,
-            sparse_scores=sparse_scores,
-            reranker_scores=reranker_scores,
-        )
-        with StepTimer("Confidence Scoring"):
-            confidence = self._confidence.score(raw_scores)
-
-        # Detect summarization requests which naturally score low on semantic relevance
+        # Detect summarization requests
         is_summary = any(w in question.lower() for w in ["summary", "summarize", "overview", "outline", "what is this document"])
-        if is_summary and confidence.level == ConfidenceLevel.LOW and len(rerank_results) > 0:
-            logger.info("Summarization request detected. Bypassing LOW confidence threshold.")
-            confidence.level = ConfidenceLevel.HIGH
 
-        # 7. Parent Context Expansion (on reranked top-k)
-        reranked_ids = [r.chunk_id for r in rerank_results]
-        child_score_map = {r.chunk_id: r.reranker_score for r in rerank_results}
-        with StepTimer("Parent Context Expansion"):
-            parent_contexts = self._parent_retriever.expand(reranked_ids, child_score_map)
+        if is_summary:
+            logger.info("Summary query detected. Bypassing standard retrieval.")
+            parent_chunks = self._chunk_store.parent_chunks
+            if len(parent_chunks) <= 6:
+                selected_parents = parent_chunks
+            else:
+                selected_parents = [
+                    parent_chunks[0],
+                    parent_chunks[1],
+                    parent_chunks[len(parent_chunks) // 2],
+                    parent_chunks[-2],
+                    parent_chunks[-1]
+                ]
+            
+            parent_contexts = [
+                ParentContext(parent_chunk=p, child_ids=["summary"], source_child_scores={"summary": 1.0})
+                for p in selected_parents
+            ]
+            
+            confidence = ConfidenceResult(
+                score=1.0, level=ConfidenceLevel.HIGH, explanation="Summary request bypass"
+            )
+        else:
+            # 3. Hybrid Retrieval (FAISS + BM25 → RRF)
+            with StepTimer("Hybrid Retrieval"):
+                if not self._hybrid:
+                    raise ValueError("Search index is unavailable. Please re-upload your document.")
+                hybrid_results = self._hybrid.search(query_embedding, rewritten_query)
+
+            if not hybrid_results:
+                logger.warning("No retrieval results")
+                answer = self._formatter.format_low_confidence(0.0)
+                self._memory.add_turn(session_id, question, answer.answer, "LOW", 0.0)
+                return answer
+
+            # Collect individual scores for confidence
+            chunk_ids = [r.chunk_id for r in hybrid_results]
+            dense_scores = [r.dense_score for r in hybrid_results if r.dense_score is not None]
+            sparse_scores = [r.sparse_score for r in hybrid_results if r.sparse_score is not None]
+
+            # 4. Get chunk texts for reranking
+            chunk_texts = []
+            for cid in chunk_ids:
+                chunk = self._chunk_store.get_chunk_by_id(cid)
+                chunk_texts.append(chunk.text if chunk else "")
+
+            # 5. Reranking
+            reranker = self._get_reranker()
+            with StepTimer("Reranking"):
+                rerank_results = reranker.rerank(rewritten_query, chunk_ids, chunk_texts)
+                reranker_scores = [r.reranker_score for r in rerank_results]
+
+            # 6. Confidence Scoring
+            raw_scores = RawScores(
+                dense_scores=dense_scores,
+                sparse_scores=sparse_scores,
+                reranker_scores=reranker_scores,
+            )
+            with StepTimer("Confidence Scoring"):
+                confidence = self._confidence.score(raw_scores)
+
+            # 7. Parent Context Expansion (on reranked top-k)
+            reranked_ids = [r.chunk_id for r in rerank_results]
+            child_score_map = {r.chunk_id: r.reranker_score for r in rerank_results}
+            with StepTimer("Parent Context Expansion"):
+                parent_contexts = self._parent_retriever.expand(reranked_ids, child_score_map)
 
         # Build context string
         context_parts = []
@@ -446,7 +466,7 @@ class RAGPipeline:
                 "page": p.page_number,
                 "document_id": p.document_id,
                 "text": p.text[:300] + "..." if len(p.text) > 300 else p.text,
-                "score": max(pc.source_child_scores.values()),
+                "score": max(pc.source_child_scores.values()) if pc.source_child_scores else 1.0,
                 "images": p.metadata.get("images", []),
             })
 
@@ -482,16 +502,23 @@ class RAGPipeline:
         unique_pages = len(set(p.parent_chunk.page_number for p in parent_contexts))
 
         if context_len > 1500:
-            dynamic_max_tokens = 3000
+            dynamic_max_tokens = 4000
         elif context_len > 800:
-            dynamic_max_tokens = 2000
+            dynamic_max_tokens = 3000
         else:
-            dynamic_max_tokens = 1000
+            dynamic_max_tokens = 2000
 
         logger.info("Dynamic max_tokens=%d (context_words=%d, chunks=%d, pages=%d)",
                      dynamic_max_tokens, context_len, num_chunks, unique_pages)
 
         history_str = "\n".join([f"User: {q}\nAI: {a}" for q, a in history]) if history else "No previous history."
+        
+        top_k_str = "**Top Retrieved Sources used for generation:**\n\n"
+        for pc in parent_contexts:
+            snippet = pc.parent_chunk.text.replace('\n', ' ')[:100]
+            top_k_str += f"- **Page {pc.parent_chunk.page_number}** (Doc: {pc.parent_chunk.document_id}): {snippet}...\n"
+        top_k_str += "\n---\n\n"
+        
         with StepTimer("LLM Generation"):
             try:
                 if confidence.level == ConfidenceLevel.HIGH:
@@ -507,7 +534,7 @@ class RAGPipeline:
                         max_tokens=dynamic_max_tokens,
                     )
                     answer = self._formatter.format_high_confidence(
-                        llm_answer, confidence.score, evidence_snippets, debug_info,
+                        top_k_str + llm_answer, confidence.score, evidence_snippets, debug_info,
                     )
 
                 elif confidence.level == ConfidenceLevel.MEDIUM:
@@ -588,43 +615,64 @@ class RAGPipeline:
             yield ("error", {"message": "Search index is unavailable. Please re-upload your document."})
             return
             
-        hybrid_results = self._hybrid.search(query_embedding, rewritten_query)
-
-        if not hybrid_results:
-            low_msg = self._formatter.LOW_CONFIDENCE_RESPONSE
-            yield ("token", {"token": low_msg})
-            yield ("done", {"points": [], "full_answer": low_msg, "confidence": "LOW", "score": 0.0})
-            self._memory.add_turn(session_id, question, low_msg, "LOW", 0.0)
-            return
-
-        chunk_ids = [r.chunk_id for r in hybrid_results]
-        chunk_texts = []
-        for cid in chunk_ids:
-            chunk = self._chunk_store.get_chunk_by_id(cid)
-            chunk_texts.append(chunk.text if chunk else "")
-
-        reranker = self._get_reranker()
-        rerank_results = reranker.rerank(rewritten_query, chunk_ids, chunk_texts)
-
-        dense_scores = [r.dense_score for r in hybrid_results if r.dense_score is not None]
-        sparse_scores = [r.sparse_score for r in hybrid_results if r.sparse_score is not None]
-        reranker_scores = [r.reranker_score for r in rerank_results]
-
-        raw_scores = RawScores(
-            dense_scores=dense_scores,
-            sparse_scores=sparse_scores,
-            reranker_scores=reranker_scores,
-        )
-        confidence = self._confidence.score(raw_scores)
-
         is_summary = any(w in question.lower() for w in ["summary", "summarize", "overview", "outline", "what is this document"])
-        if is_summary and confidence.level == ConfidenceLevel.LOW and len(rerank_results) > 0:
-            confidence.level = ConfidenceLevel.HIGH
 
-        # Parent context expansion
-        reranked_ids = [r.chunk_id for r in rerank_results]
-        child_score_map = {r.chunk_id: r.reranker_score for r in rerank_results}
-        parent_contexts = self._parent_retriever.expand(reranked_ids, child_score_map)
+        if is_summary:
+            logger.info("Summary query detected in stream. Bypassing standard retrieval.")
+            parent_chunks = self._chunk_store.parent_chunks
+            if len(parent_chunks) <= 6:
+                selected_parents = parent_chunks
+            else:
+                selected_parents = [
+                    parent_chunks[0],
+                    parent_chunks[1],
+                    parent_chunks[len(parent_chunks) // 2],
+                    parent_chunks[-2],
+                    parent_chunks[-1]
+                ]
+            
+            parent_contexts = [
+                ParentContext(parent_chunk=p, child_ids=["summary"], source_child_scores={"summary": 1.0})
+                for p in selected_parents
+            ]
+            
+            confidence = ConfidenceResult(
+                score=1.0, level=ConfidenceLevel.HIGH, explanation="Summary request bypass"
+            )
+        else:
+            hybrid_results = self._hybrid.search(query_embedding, rewritten_query)
+
+            if not hybrid_results:
+                low_msg = self._formatter.LOW_CONFIDENCE_RESPONSE
+                yield ("token", {"token": low_msg})
+                yield ("done", {"points": [], "full_answer": low_msg, "confidence": "LOW", "score": 0.0})
+                self._memory.add_turn(session_id, question, low_msg, "LOW", 0.0)
+                return
+
+            chunk_ids = [r.chunk_id for r in hybrid_results]
+            chunk_texts = []
+            for cid in chunk_ids:
+                chunk = self._chunk_store.get_chunk_by_id(cid)
+                chunk_texts.append(chunk.text if chunk else "")
+
+            reranker = self._get_reranker()
+            rerank_results = reranker.rerank(rewritten_query, chunk_ids, chunk_texts)
+
+            dense_scores = [r.dense_score for r in hybrid_results if r.dense_score is not None]
+            sparse_scores = [r.sparse_score for r in hybrid_results if r.sparse_score is not None]
+            reranker_scores = [r.reranker_score for r in rerank_results]
+
+            raw_scores = RawScores(
+                dense_scores=dense_scores,
+                sparse_scores=sparse_scores,
+                reranker_scores=reranker_scores,
+            )
+            confidence = self._confidence.score(raw_scores)
+
+            # Parent context expansion
+            reranked_ids = [r.chunk_id for r in rerank_results]
+            child_score_map = {r.chunk_id: r.reranker_score for r in rerank_results}
+            parent_contexts = self._parent_retriever.expand(reranked_ids, child_score_map)
 
         context_parts = []
         evidence_snippets = []
@@ -635,7 +683,7 @@ class RAGPipeline:
                 "page": p.page_number,
                 "document_id": p.document_id,
                 "text": p.text[:300] + "..." if len(p.text) > 300 else p.text,
-                "score": max(pc.source_child_scores.values()),
+                "score": max(pc.source_child_scores.values()) if pc.source_child_scores else 1.0,
             })
 
         context = "\n\n---\n\n".join(context_parts)
@@ -680,6 +728,16 @@ class RAGPipeline:
 
         try:
             logger.info("Calling Groq stream...")
+            
+            top_k_str = "**Top Retrieved Sources used for generation:**\n\n"
+            for pc in parent_contexts:
+                snippet = pc.parent_chunk.text.replace('\n', ' ')[:100]
+                top_k_str += f"- **Page {pc.parent_chunk.page_number}** (Doc: {pc.parent_chunk.document_id}): {snippet}...\n"
+            top_k_str += "\n---\n\n"
+            
+            yield ("token", {"token": top_k_str})
+            full_answer.append(top_k_str)
+            
             token_count = 0
             for token in groq.generate_stream(
                 system_prompt="You are a precise document Q&A assistant.",

@@ -55,28 +55,27 @@ class AnswerFormatter:
 is the context provided below — do NOT use any outside knowledge.
 
 ════════════════════════════════════════════════════════
+════════════════════════════════════════════════════════
 CITATION RULES  (non-negotiable)
 ════════════════════════════════════════════════════════
-• Use [pX] where X is the page number, or [pX:cY] when a chunk id is available.
+• Use [pX] where X is the page number.
+• EVERY SINGLE LINE OR SENTENCE in your output MUST have a citation to indicate exactly which page it came from.
 • Place the citation token IMMEDIATELY after the clause or sentence it supports —
   never batch citations at the end of a paragraph.
   ✓  "Revenue reached ₹12,000 Cr in H1-26 [p4]."
-  ✗  "Revenue reached ₹12,000 Cr in H1-26. [p3][p4][p7]"
-• Every factual claim, number, percentage, or named entity MUST carry a citation.
-• If the same fact is supported by multiple pages, cite all: [p3][p5].
+  ✗  "Revenue reached ₹12,000 Cr in H1-26. [p3][p4]"
 • If a fact is NOT present in the context, write exactly:
   "Not found in the document." — never guess or infer.
 
 ════════════════════════════════════════════════════════
 ANSWER LENGTH & DEPTH
 ════════════════════════════════════════════════════════
-• Scale answer length to the richness of the context:
-  - Sparse context (1-2 chunks)   → concise paragraph, 80-150 words.
-  - Moderate context (3-5 chunks) → structured answer, 150-300 words.
-  - Rich context (6+ chunks)      → thorough answer, 300-600 words; use
+• Scale answer length dynamically to the richness of the context:
+  - Sparse context (1-2 chunks)   → concise paragraph, 150-300 words.
+  - Moderate context (3-5 chunks) → structured answer, 300-600 words.
+  - Rich context (6+ chunks)      → extremely thorough and lengthy answer, 600-1000+ words; use
     headings (##) and bullet points to organise multiple sub-topics.
-• Never truncate when relevant detail remains in the context.
-• Never pad with filler when the context is thin.
+• Never truncate when relevant detail remains in the context. Extract every useful detail.
 
 ════════════════════════════════════════════════════════
 NUMERIC & TABLE QUESTIONS
@@ -115,8 +114,8 @@ is the context provided below — do NOT use any outside knowledge.
 The retrieved context only partially covers the user's question. Your task has two parts:
 
 PART 1 — Answer what you can
-• Extract and present every relevant fact from the context, citing each with [pX] or [pX:cY]
-  immediately after the supporting sentence.
+• Extract and present every relevant fact from the context.
+• EVERY SINGLE LINE OR SENTENCE in your output MUST have a citation formatted as [pX].
 • Clearly mark which aspects of the question ARE covered by the context.
 • If a sub-part of the question has no support in the context, say:
   "Not found in the document." for that sub-part.
